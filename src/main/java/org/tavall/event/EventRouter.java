@@ -1,38 +1,63 @@
 package org.tavall.event;
 
 import org.tavall.enums.EventPriority;
+import org.tavall.enums.EventScope;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.*;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Canonical runtime routing and dispatch implementation for Tavall events.
  * Manages thread-safe subscription registries, priority ordering, cancellation semantics,
- * and leak-free lifecycle unloading.
+ * leak-free lifecycle unloading, bounded replay logging, and observability hooks.
  */
 public class EventRouter implements IEventRouter, AutoCloseable {
+
+    public static final int DEFAULT_REPLAY_CAPACITY = 1_000;
 
     private static final EventRouter DEFAULT_INSTANCE = new EventRouter();
 
     private final ConcurrentMap<Class<?>, List<DefaultEventSubscription<?>>> subscriptions = new ConcurrentHashMap<>();
+    private final CopyOnWriteArrayList<ObserverRegistration> observers = new CopyOnWriteArrayList<>();
+    private final BoundedReplayLog replayLog;
+    private final ThreadLocal<String> currentTraceId = new ThreadLocal<>();
     private final ExecutorService executorService;
     private final boolean ownedExecutor;
 
     public EventRouter() {
-        this(ForkJoinPool.commonPool(), false);
+        this(ForkJoinPool.commonPool(), false, DEFAULT_REPLAY_CAPACITY);
+    }
+
+    public EventRouter(int replayCapacity) {
+        this(ForkJoinPool.commonPool(), false, replayCapacity);
     }
 
     public EventRouter(ExecutorService executorService) {
-        this(executorService, true);
+        this(executorService, true, DEFAULT_REPLAY_CAPACITY);
     }
 
-    private EventRouter(ExecutorService executorService, boolean ownedExecutor) {
+    public EventRouter(ExecutorService executorService, int replayCapacity) {
+        this(executorService, true, replayCapacity);
+    }
+
+    private EventRouter(ExecutorService executorService, boolean ownedExecutor, int replayCapacity) {
         this.executorService = Objects.requireNonNull(executorService, "executorService cannot be null");
         this.ownedExecutor = ownedExecutor;
+        this.replayLog = new BoundedReplayLog(replayCapacity);
     }
 
     public static EventRouter getDefault() {
@@ -73,6 +98,13 @@ public class EventRouter implements IEventRouter, AutoCloseable {
     }
 
     @Override
+    public void registerObserver(Object owner, EventObserver observer) {
+        Objects.requireNonNull(owner, "owner cannot be null");
+        Objects.requireNonNull(observer, "observer cannot be null");
+        observers.add(new ObserverRegistration(owner, observer));
+    }
+
+    @Override
     public <E> void dispatch(TavallEvent<E> eventDefinition, E payload) {
         Objects.requireNonNull(eventDefinition, "eventDefinition cannot be null");
         Objects.requireNonNull(payload, "payload cannot be null");
@@ -90,47 +122,117 @@ public class EventRouter implements IEventRouter, AutoCloseable {
         Objects.requireNonNull(eventDefinition, "eventDefinition cannot be null");
         Objects.requireNonNull(payload, "payload cannot be null");
 
-        return CompletableFuture.runAsync(() -> executeDispatch(eventDefinition, payload), executorService);
+        CompletableFuture<Void> future = CompletableFuture.runAsync(
+                () -> executeDispatch(eventDefinition, payload),
+                executorService
+        );
+        Duration timeout = eventDefinition.getSettings().getTimeout();
+        if (timeout != null && !timeout.isZero() && !timeout.isNegative()) {
+            future = future.orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        }
+        return future;
     }
 
     @SuppressWarnings("unchecked")
     private <E> void executeDispatch(TavallEvent<E> eventDefinition, E payload) {
-        EventContext context = new EventContext(eventDefinition.getSettings().isCancellable());
+        String inheritedTrace = currentTraceId.get();
+        boolean ownsTrace = inheritedTrace == null;
+        String traceId = ownsTrace ? UUID.randomUUID().toString() : inheritedTrace;
+        if (ownsTrace) {
+            currentTraceId.set(traceId);
+        }
 
-        eventDefinition.beforeDispatch(payload, context);
+        try {
+            EventSettings settings = eventDefinition.getSettings();
+            EventContext context = new EventContext(settings.isCancellable(), traceId, 1, EventScope.SYSTEM, null);
+            context.setEventType(eventDefinition.getPayloadType().getName());
+            context.setReplayable(settings.isReplayable());
 
-        List<DefaultEventSubscription<?>> rawList = subscriptions.get(eventDefinition.getPayloadType());
-        if (rawList != null && !rawList.isEmpty()) {
-            List<DefaultEventSubscription<E>> sorted = new ArrayList<>();
-            for (DefaultEventSubscription<?> sub : rawList) {
-                if (sub.isActive()) {
-                    sorted.add((DefaultEventSubscription<E>) sub);
+            long startNanos = System.nanoTime();
+            Throwable error = null;
+            try {
+                eventDefinition.beforeDispatch(payload, context);
+                invokeHandlers(eventDefinition, payload, context);
+                eventDefinition.afterDispatch(payload, context);
+            } catch (Throwable t) {
+                error = t;
+                throw t;
+            } finally {
+                EventEnvelope envelope = context.getEnvelope();
+                if (envelope.replayable()) {
+                    replayLog.add(envelope);
                 }
+                notifyObservers(envelope, System.nanoTime() - startNanos, error);
             }
+        } finally {
+            if (ownsTrace) {
+                currentTraceId.remove();
+            } else {
+                currentTraceId.set(inheritedTrace);
+            }
+        }
+    }
 
-            // Sort descending by priority level (CRITICAL 15 first down to LOW 0)
-            sorted.sort((a, b) -> Integer.compare(b.getPriority().getLevel(), a.getPriority().getLevel()));
+    @SuppressWarnings("unchecked")
+    private <E> void invokeHandlers(TavallEvent<E> eventDefinition, E payload, EventContext context) {
+        List<DefaultEventSubscription<?>> rawList = subscriptions.get(eventDefinition.getPayloadType());
+        if (rawList == null || rawList.isEmpty()) {
+            return;
+        }
 
-            for (DefaultEventSubscription<E> sub : sorted) {
-                if (!sub.isActive()) {
-                    continue;
-                }
-                if (context.isCancelled()) {
-                    break;
-                }
-                try {
-                    sub.handler.handle(payload, context);
-                } catch (Exception ex) {
-                    throw new EventDispatchException(
-                            eventDefinition.getPayloadType(),
-                            "Handler execution failed for event: " + eventDefinition.getPayloadType().getName(),
-                            ex
-                    );
-                }
+        List<DefaultEventSubscription<E>> sorted = new ArrayList<>();
+        for (DefaultEventSubscription<?> sub : rawList) {
+            if (sub.isActive()) {
+                sorted.add((DefaultEventSubscription<E>) sub);
             }
         }
 
-        eventDefinition.afterDispatch(payload, context);
+        // Sort descending by priority level (CRITICAL 15 first down to LOW 0)
+        sorted.sort((a, b) -> Integer.compare(b.getPriority().getLevel(), a.getPriority().getLevel()));
+
+        for (DefaultEventSubscription<E> sub : sorted) {
+            if (!sub.isActive()) {
+                continue;
+            }
+            if (context.isCancelled()) {
+                break;
+            }
+            try {
+                sub.handler.handle(payload, context);
+            } catch (Exception ex) {
+                throw new EventDispatchException(
+                        eventDefinition.getPayloadType(),
+                        "Handler execution failed for event: " + eventDefinition.getPayloadType().getName(),
+                        ex
+                );
+            }
+        }
+    }
+
+    private void notifyObservers(EventEnvelope envelope, long durationNanos, Throwable error) {
+        for (ObserverRegistration registration : observers) {
+            try {
+                registration.observer().onDispatched(envelope, durationNanos, error);
+            } catch (Throwable ignored) {
+                // Observability must never break event dispatch.
+            }
+        }
+    }
+
+    @Override
+    public List<EventEnvelope> replayByTrace(String traceId) {
+        if (traceId == null) {
+            return List.of();
+        }
+        return replayLog.byTrace(traceId);
+    }
+
+    @Override
+    public List<EventEnvelope> replayByScope(EventScope scope, String scopeId, int limit) {
+        if (scope == null || limit <= 0) {
+            return List.of();
+        }
+        return replayLog.byScope(scope, scopeId, limit);
     }
 
     @Override
@@ -160,6 +262,7 @@ public class EventRouter implements IEventRouter, AutoCloseable {
             });
         }
         subscriptions.entrySet().removeIf(entry -> entry.getValue().isEmpty());
+        observers.removeIf(registration -> owner.equals(registration.owner()));
     }
 
     @Override
@@ -171,6 +274,7 @@ public class EventRouter implements IEventRouter, AutoCloseable {
             list.clear();
         }
         subscriptions.clear();
+        observers.clear();
     }
 
     @Override
@@ -193,6 +297,50 @@ public class EventRouter implements IEventRouter, AutoCloseable {
         reset();
         if (ownedExecutor && !executorService.isShutdown()) {
             executorService.shutdown();
+        }
+    }
+
+    private record ObserverRegistration(Object owner, EventObserver observer) {}
+
+    private static final class BoundedReplayLog {
+        private final int capacity;
+        private final Deque<EventEnvelope> entries = new ArrayDeque<>();
+
+        private BoundedReplayLog(int capacity) {
+            if (capacity <= 0) {
+                throw new IllegalArgumentException("replayCapacity must be positive");
+            }
+            this.capacity = capacity;
+        }
+
+        synchronized void add(EventEnvelope envelope) {
+            if (entries.size() >= capacity) {
+                entries.removeFirst();
+            }
+            entries.addLast(envelope);
+        }
+
+        synchronized List<EventEnvelope> byTrace(String traceId) {
+            List<EventEnvelope> result = new ArrayList<>();
+            for (EventEnvelope envelope : entries) {
+                if (traceId.equals(envelope.traceId())) {
+                    result.add(envelope);
+                }
+            }
+            return Collections.unmodifiableList(result);
+        }
+
+        synchronized List<EventEnvelope> byScope(EventScope scope, String scopeId, int limit) {
+            List<EventEnvelope> result = new ArrayList<>();
+            for (EventEnvelope envelope : entries) {
+                if (result.size() >= limit) {
+                    break;
+                }
+                if (envelope.scope() == scope && Objects.equals(envelope.scopeId(), scopeId)) {
+                    result.add(envelope);
+                }
+            }
+            return Collections.unmodifiableList(result);
         }
     }
 
