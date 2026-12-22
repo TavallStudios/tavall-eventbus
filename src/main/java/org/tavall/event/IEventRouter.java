@@ -1,7 +1,9 @@
 package org.tavall.event;
 
 import org.tavall.enums.EventPriority;
+import org.tavall.enums.EventScope;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -58,4 +60,26 @@ public interface IEventRouter {
      * @return the number of active subscriptions registered for the given payload class
      */
     int subscriptionCount(Class<?> payloadType);
+
+    /**
+     * Registers an observability observer owned by the given owner object.
+     * Observers are removed automatically by {@link #unregisterAll(Object)} during module reload/unload.
+     */
+    default void registerObserver(Object owner, EventObserver observer) {
+    }
+
+    /**
+     * Returns replayable envelopes recorded for the given correlation trace, in dispatch order.
+     */
+    default List<EventEnvelope> replayByTrace(String traceId) {
+        return List.of();
+    }
+
+    /**
+     * Returns up to {@code limit} replayable envelopes recorded for the given scope and scope id,
+     * in dispatch order. A {@code null} scopeId matches envelopes with a null scope id.
+     */
+    default List<EventEnvelope> replayByScope(EventScope scope, String scopeId, int limit) {
+        return List.of();
+    }
 }

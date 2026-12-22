@@ -24,6 +24,7 @@ public final class EventSettings {
     private final Duration timeout;
     private final Set<EventTag> tags;
     private final EventDomain domain;
+    private final boolean replayable;
 
     private EventSettings(Builder builder) {
         this.async = builder.async;
@@ -34,6 +35,7 @@ public final class EventSettings {
                 ? Collections.emptySet()
                 : Collections.unmodifiableSet(EnumSet.copyOf(builder.tags));
         this.domain = builder.domain;
+        this.replayable = builder.replayable;
     }
 
     public static Builder builder() {
@@ -68,6 +70,10 @@ public final class EventSettings {
         return domain;
     }
 
+    public boolean isReplayable() {
+        return replayable;
+    }
+
     public static final class Builder {
         private boolean async = false;
         private boolean cancellable = true;
@@ -75,6 +81,7 @@ public final class EventSettings {
         private Duration timeout = Duration.ofSeconds(30);
         private final Set<EventTag> tags = EnumSet.noneOf(EventTag.class);
         private EventDomain domain = EventDomain.GLOBAL;
+        private boolean replayable = true;
 
         private Builder() {}
 
@@ -112,6 +119,11 @@ public final class EventSettings {
 
         public Builder domain(EventDomain domain) {
             this.domain = Objects.requireNonNull(domain, "domain cannot be null");
+            return this;
+        }
+
+        public Builder replayable(boolean replayable) {
+            this.replayable = replayable;
             return this;
         }
 
