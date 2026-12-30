@@ -1,3 +1,4 @@
+import org.gradle.api.tasks.Copy
 import java.util.zip.ZipFile
 
 plugins {
@@ -18,7 +19,12 @@ java {
 
 repositories {
     mavenLocal()
-    mavenCentral()
+    mavenCentral {
+        content {
+            excludeGroupByRegex("org\\.tavall(?:\\..*)?")
+            excludeGroupByRegex("com\\.tavall(?:\\..*)?")
+        }
+    }
     val githubToken = providers.environmentVariable("GITHUB_TOKEN").orNull
     if (!githubToken.isNullOrBlank()) {
         listOf(
@@ -45,6 +51,7 @@ repositories {
 }
 
 dependencies {
+    api("org.tavall:tavall-logging:1.0.0")
     testImplementation(platform("org.junit:junit-bom:5.10.2"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.2")
@@ -101,4 +108,13 @@ publishing {
             }
         }
     }
+}
+
+
+tasks.register<Copy>("tavallCiArtifact") {
+    val binaryJar = tasks.named<Jar>("jar")
+    dependsOn(binaryJar)
+    from(binaryJar.flatMap { it.archiveFile })
+    into(layout.buildDirectory.dir("tavall-ci-artifacts"))
+    rename { "tavall-eventbus.jar" }
 }

@@ -12,21 +12,30 @@ build:
 resources:
   mode: SYSTEM
 
+dependencies:
+  - kind: source
+    identity: TavallStudios/tavall-logging
+    role: SHARED_DEP
+    selector: required-source
+
+artifacts:
+  - name: tavall-eventbus
+    path: build/tavall-ci-artifacts/tavall-eventbus.jar
+
 requiredChecks:
-  - compilation
-  - unit-tests
   - quality
 
 checks:
-  compilation:
-    executor: gradle
-    tasks:
-      - classes
-  unit-tests:
-    executor: gradle
-    tasks:
-      - test
   quality:
     executor: gradle
     tasks:
-      - check
+      - "clean"
+      - "check"
+      - "assemble"
+      - tavallCiArtifact
+
+  artifact:
+    executor: gradle
+    tasks:
+      - tavallCiArtifact
+    includeInAll: false
